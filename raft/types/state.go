@@ -1,6 +1,9 @@
 package types
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // ErrNotLeader is returned by Submit() when the node is not the leader.
 var ErrNotLeader = errors.New("raft: not the leader")
@@ -38,4 +41,31 @@ type CommitResult struct {
 	// Error is non-nil if the entry could not be committed
 	// (e.g., the node lost leadership before the entry was committed).
 	Error error
+}
+
+// Config holds the configuration for a Raft node.
+type Config struct {
+	// ID is the unique identifier for this server.
+	ID ServerID
+
+	// Peers is the list of all server IDs in the cluster (including this node).
+	Peers []ServerID
+
+	// ElectionTimeoutMin is the minimum election timeout duration.
+	ElectionTimeoutMin time.Duration
+
+	// ElectionTimeoutMax is the maximum election timeout duration.
+	ElectionTimeoutMax time.Duration
+
+	// HeartbeatInterval is how often the leader sends heartbeats.
+	HeartbeatInterval time.Duration
+
+	// Storage is the persistence backend.
+	Storage Storage
+
+	// Transport is the network layer.
+	Transport Transport
+
+	// StateMachine is the application state machine.
+	StateMachine StateMachine
 }

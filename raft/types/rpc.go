@@ -39,7 +39,7 @@ type AppendEntriesArgs struct {
 	PrevLogTerm Term
 
 	// Entries are the log entries to replicate (empty for heartbeats).
-	Entries []LogEntry
+	Entries LogEntries
 
 	// LeaderCommit is the leader's commitIndex.
 	LeaderCommit uint64
