@@ -41,10 +41,60 @@ func (n *Node) HandleAppendEntries(args types.AppendEntriesArgs) types.AppendEnt
 	// 6. Update reply term (may have changed in step 2)
 	reply.Term = n.currentTerm
 
-	// 7. TODO (next milestone): consistency check, append entries, update commitIndex
-	//    For now, just acknowledge the heartbeat
-	reply.Success = true
+	if args.PrevLogIndex > 0 {
+		prevItem, ok := n.log.TermAt(args.PrevLogIndex)
+		if !ok {
+			reply.Success = false
+			return reply
+		}
 
+		if prevItem != args.PrevLogTerm {
+			reply.Success = false
+			return reply
+		}
+	}
+
+	if len(args.Entries) > 0 {
+		logModified := false
+
+		for i, entry := range args.Entries {
+			existingTerm, ok := n.log.TermAt(entry.Index)
+
+			if !ok {
+				// Entry doesn't exist yet — append this and all remaining
+				n.log.Append(args.Entries[i:]...)
+				logModified = true
+				break
+			}
+
+			if existingTerm != entry.Term {
+				// Conflict! Same index, different term.
+				// Delete this entry and everything after it.
+				n.log.TruncateFrom(entry.Index)
+				n.log.Append(args.Entries[i:]...)
+
+				logModified = true
+				break
+			}
+		}
+
+		if logModified {
+			n.storage.SaveState(n.currentTerm, n.votedFor, n.log)
+		}
+	}
+
+	if args.LeaderCommit > n.commitIndex {
+		newCommitIndex := min(args.LeaderCommit, n.log.LastIndex())
+		if newCommitIndex > n.commitIndex {
+			n.commitIndex = newCommitIndex
+			select {
+			case n.commitNotify <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	reply.Success = true
 	return reply
 }
 
@@ -62,7 +112,7 @@ func (n *Node) runHeartbeatLoop() {
 				continue
 			}
 			n.mu.Unlock()
-			n.sendHeartbeats()
+			n.broadcastAppendEntries()
 			n.heartbeatTimer.Reset(n.heartbeatInterval)
 		case <-n.triggerReplication:
 			n.mu.Lock()
@@ -71,19 +121,15 @@ func (n *Node) runHeartbeatLoop() {
 				continue
 			}
 			n.mu.Unlock()
-			n.sendHeartbeats()
+			n.broadcastAppendEntries()
 			n.heartbeatTimer.Reset(n.heartbeatInterval)
 		}
 	}
 }
 
-func (n *Node) sendHeartbeats() {
+func (n *Node) broadcastAppendEntries() {
 	n.mu.Lock()
-	savedTerm := n.currentTerm
-	savedID := n.id
-	savedCommit := n.commitIndex
-	lastLogIndex := n.log.LastIndex()
-	lastLogTerm := n.log.LastTerm()
+
 	peers := slices.DeleteFunc(slices.Clone(n.peers), func(s types.ServerID) bool {
 		return s == n.id
 	})
@@ -91,34 +137,54 @@ func (n *Node) sendHeartbeats() {
 	n.mu.Unlock()
 
 	for _, peer := range peers {
-		go func(p types.ServerID) {
-			args := types.AppendEntriesArgs{
-				Term:         savedTerm,
-				LeaderID:     savedID,
-				PrevLogIndex: lastLogIndex,
-				PrevLogTerm:  lastLogTerm,
-				Entries:      nil, // empty - heartbeat only
-				LeaderCommit: savedCommit,
-			}
-
-			reply, err := n.transport.SendAppendEntries(peer, args)
-			if err != nil {
-				return // peer unreachable
-			}
-
-			n.mu.Lock()
-			defer n.mu.Unlock()
-
-			// Stale Check
-			if n.currentTerm != savedTerm || n.state != types.Leader {
-				return
-			}
-
-			// Higher term discovered
-
-			if reply.Term > n.currentTerm {
-				n.becomeFollower(reply.Term)
-			}
-		}(peer)
+		go n.sendAppendEntries(peer)
 	}
+
+}
+
+func (n *Node) sendAppendEntries(peer types.ServerID) {
+	n.mu.Lock()
+
+	prevLogIndex := n.nextIndex[peer] - 1
+	prevLogTerm, _ := n.log.TermAt(prevLogIndex)
+	entries := n.log.EntriesFrom(n.nextIndex[peer])
+	savedTerm := n.currentTerm
+	args := types.AppendEntriesArgs{
+		Term:         savedTerm,
+		LeaderID:     n.id,
+		PrevLogIndex: prevLogIndex,
+		PrevLogTerm:  prevLogTerm,
+		Entries:      entries,
+		LeaderCommit: n.commitIndex,
+	}
+
+	n.mu.Unlock()
+
+	reply, err := n.transport.SendAppendEntries(peer, args)
+	if err != nil {
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.currentTerm != savedTerm || n.state != types.Leader {
+		return
+	}
+
+	if reply.Term > n.currentTerm {
+		n.becomeFollower(reply.Term)
+		return
+	}
+
+	if reply.Success {
+		n.nextIndex[peer] = prevLogIndex + uint64(len(entries)) + 1
+		n.matchIndex[peer] = prevLogIndex + uint64(len(entries))
+		n.advanceCommitIndex()
+	}
+
+	if n.nextIndex[peer] > 1 {
+		n.nextIndex[peer]--
+	}
+
 }

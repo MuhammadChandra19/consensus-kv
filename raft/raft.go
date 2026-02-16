@@ -174,9 +174,10 @@ func (n *Node) Start() error {
 
 	n.transport.Register(n.id, n)
 
-	n.wg.Add(2)
+	n.wg.Add(3)
 	go n.runElectionTimer()
 	go n.runHeartbeatLoop()
+	go n.runCommitApplier()
 
 	return nil
 }
@@ -198,14 +199,33 @@ func (n *Node) Stop() {
 // Returns ErrShutdown if the node is shutting down.
 func (n *Node) Submit(command []byte) (<-chan types.CommitResult, error) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 
 	if n.state != types.Leader {
+		n.mu.Unlock()
 		return nil, types.ErrNotLeader
 	}
 
-	// TODO: append entry, persist, trigger replication
-	return nil, nil
+	newIndex := n.log.LastIndex() + 1
+	logEntry := types.LogEntry{
+		Index:   newIndex,
+		Term:    n.currentTerm,
+		Command: command,
+	}
+
+	n.log.Append(logEntry)
+	n.storage.SaveState(n.currentTerm, n.votedFor, n.log)
+
+	ch := make(chan types.CommitResult, 1)
+	n.pendingCommits[newIndex] = ch
+	n.mu.Unlock()
+
+	// Signal immediate heartbeat
+	select {
+	case n.triggerReplication <- struct{}{}:
+	default:
+	}
+
+	return ch, nil
 }
 
 // State returns the current node state (Follower, Candidate, or Leader).
