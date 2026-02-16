@@ -29,12 +29,14 @@ func NewInMemoryTransport() *InMemoryTransport {
 	}
 }
 
+// Register add handler to memory
 func (t *InMemoryTransport) Register(id types.ServerID, handler types.RPCHandler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.handlers[id] = handler
 }
 
+// SendRequestVote sending request vote
 func (t *InMemoryTransport) SendRequestVote(target types.ServerID, args types.RequestVoteArgs) (types.RequestVoteReply, error) {
 	handler, err := t.getHandler(args.CandidateID, target)
 	if err != nil {
@@ -43,6 +45,7 @@ func (t *InMemoryTransport) SendRequestVote(target types.ServerID, args types.Re
 	return handler.HandleRequestVote(args), nil
 }
 
+// SendAppendEntries send request to append entries
 func (t *InMemoryTransport) SendAppendEntries(target types.ServerID, args types.AppendEntriesArgs) (types.AppendEntriesReply, error) {
 	handler, err := t.getHandler(args.LeaderID, target)
 	if err != nil {
@@ -51,6 +54,7 @@ func (t *InMemoryTransport) SendAppendEntries(target types.ServerID, args types.
 	return handler.HandleAppendEntries(args), nil
 }
 
+// SendInstallSnapshot send request to install snapshot
 func (t *InMemoryTransport) SendInstallSnapshot(target types.ServerID, args types.InstallSnapshotArgs) (types.InstallSnapshotReply, error) {
 	handler, err := t.getHandler(args.LeaderID, target)
 	if err != nil {

@@ -25,6 +25,7 @@ func NewInMemoryStorage() *InMemoryStorage {
 	}
 }
 
+// SaveState in memory
 func (s *InMemoryStorage) SaveState(currentTerm types.Term, votedFor *types.ServerID, log types.LogEntries) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -45,6 +46,7 @@ func (s *InMemoryStorage) SaveState(currentTerm types.Term, votedFor *types.Serv
 	return nil
 }
 
+// LoadState loading in memory state
 func (s *InMemoryStorage) LoadState() (types.Term, *types.ServerID, types.LogEntries, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -62,6 +64,7 @@ func (s *InMemoryStorage) LoadState() (types.Term, *types.ServerID, types.LogEnt
 	return s.currentTerm, votedFor, log, nil
 }
 
+// SaveSnapshot save in memory
 func (s *InMemoryStorage) SaveSnapshot(snapshot types.Snapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,6 +81,7 @@ func (s *InMemoryStorage) SaveSnapshot(snapshot types.Snapshot) error {
 	return nil
 }
 
+// LoadSnapshot load from memory
 func (s *InMemoryStorage) LoadSnapshot() (*types.Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -3,6 +3,8 @@ package types
 import (
 	"errors"
 	"time"
+
+	"math/rand"
 )
 
 // ErrNotLeader is returned by Submit() when the node is not the leader.
@@ -68,4 +70,10 @@ type Config struct {
 
 	// StateMachine is the application state machine.
 	StateMachine StateMachine
+}
+
+// RandomElectionTimeout Returns a random duration between ElectionTimeoutMin and ElectionTimeoutMax
+func (c Config) RandomElectionTimeout() time.Duration {
+	diff := c.ElectionTimeoutMax - c.ElectionTimeoutMin
+	return c.ElectionTimeoutMin + time.Duration(rand.Int63n(int64(diff)))
 }

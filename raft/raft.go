@@ -19,7 +19,7 @@ type Node struct {
 	// --- Persistent State ---
 	currentTerm types.Term
 	votedFor    *types.ServerID
-	log         []types.LogEntry // index 0 = sentinel
+	log         types.LogEntries // index 0 = sentinel
 
 	// --- Volatile state (all servers) ---
 	commitIndex uint64
@@ -56,44 +56,128 @@ type Node struct {
 	// --- Pending client requests (leader only) ---
 	// Maps log index to the channel that Submit() returned to the caller.
 	pendingCommits map[uint64]chan types.CommitResult
+
+	randomElectionTimeout func() time.Duration
+
+	heartbeatInterval time.Duration
 }
 
 func (n *Node) becomeFollower(term types.Term) {
+
+	if n.state == types.Leader {
+		for _, ch := range n.pendingCommits {
+			ch <- types.CommitResult{Error: types.ErrNotLeader}
+		}
+		n.pendingCommits = make(map[uint64]chan types.CommitResult)
+	}
 	n.state = types.Follower
 	n.currentTerm = term
 
 	n.votedFor = nil
 	n.leaderID = nil
+
+	n.heartbeatTimer.Stop()
+	n.resetElectionTimer()
+	n.storage.SaveState(n.currentTerm, n.votedFor, n.log)
+}
+
+func (n *Node) becomeCandidate() {
+	n.state = types.Candidate
+	n.currentTerm++
+	n.votedFor = &n.id
+	n.leaderID = nil
+
+	n.resetElectionTimer()
+	n.storage.SaveState(n.currentTerm, n.votedFor, n.log)
 }
 
 func (n *Node) becomeLeader() {
 	n.state = types.Leader
 	n.leaderID = &n.id
+
+	n.electionTimer.Stop()
+	for _, peer := range n.peers {
+		if peer == n.id {
+			continue
+		}
+		n.nextIndex[peer] = n.log.LastIndex() + 1
+		n.matchIndex[peer] = 0
+	}
+
+	if !n.heartbeatTimer.Stop() {
+		select {
+		case <-n.heartbeatTimer.C:
+		default:
+		}
+	}
+
+	n.heartbeatTimer.Reset(n.heartbeatInterval)
+
+	// Signal immediate heartbeat
+	select {
+	case n.triggerReplication <- struct{}{}:
+	default:
+	}
 }
 
 // NewRaftNode creates a new Raft node with the given configuration.
 // The node does not start until Start() is called.
 func NewRaftNode(config types.Config) *Node {
 	return &Node{
-		id:                 config.ID,
-		peers:              config.Peers,
-		storage:            config.Storage,
-		transport:          config.Transport,
-		stateMachine:       config.StateMachine,
-		log:                types.NewLogEntries(0, 0),
-		state:              types.Follower,
-		nextIndex:          make(map[types.ServerID]uint64),
-		matchIndex:         make(map[types.ServerID]uint64),
-		triggerReplication:  make(chan struct{}, 1),
-		commitNotify:       make(chan struct{}, 1),
-		pendingCommits:     make(map[uint64]chan types.CommitResult),
+		id:                    config.ID,
+		peers:                 config.Peers,
+		storage:               config.Storage,
+		transport:             config.Transport,
+		stateMachine:          config.StateMachine,
+		heartbeatInterval:     config.HeartbeatInterval,
+		log:                   types.NewLogEntries(0, 0),
+		state:                 types.Follower,
+		nextIndex:             make(map[types.ServerID]uint64),
+		matchIndex:            make(map[types.ServerID]uint64),
+		triggerReplication:    make(chan struct{}, 1),
+		commitNotify:          make(chan struct{}, 1),
+		pendingCommits:        make(map[uint64]chan types.CommitResult),
+		randomElectionTimeout: config.RandomElectionTimeout,
 	}
 }
 
 // Start begins the Raft node's operation. It loads persisted state,
 // registers the RPC handler with the transport, and starts goroutines.
 func (n *Node) Start() error {
-	// TODO: load persisted state, register RPC handler, start goroutines
+	currentTerm, votedFor, log, err := n.storage.LoadState()
+	if err != nil {
+		return err
+	}
+
+	n.currentTerm = currentTerm
+	n.votedFor = votedFor
+	n.log = log
+
+	snapshot, err := n.storage.LoadSnapshot()
+	if err != nil {
+		return err
+	}
+
+	if snapshot != nil {
+		n.lastSnapshotIndex = snapshot.LastIncludedIndex
+		n.lastSnapshotTerm = snapshot.LastIncludedTerm
+		n.lastApplied = snapshot.LastIncludedIndex
+		n.commitIndex = snapshot.LastIncludedIndex
+	}
+
+	n.ctx, n.cancelFunc = context.WithCancel(context.Background())
+
+	n.electionTimer = time.NewTimer(n.randomElectionTimeout())
+	// Immediately stop it (only leaders use it)
+	n.heartbeatTimer = time.NewTimer(n.heartbeatInterval)
+	n.heartbeatTimer.Stop()
+
+	n.transport.Register(n.id, n)
+
+	n.wg.Add(2)
+	go n.runElectionTimer()
+	go n.runHeartbeatLoop()
+
 	return nil
 }
 
@@ -136,4 +220,31 @@ func (n *Node) LeaderID() *types.ServerID {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.leaderID
+}
+
+// HandleInstallSnapshot Handle the installation of snapshot
+func (n *Node) HandleInstallSnapshot(args types.InstallSnapshotArgs) types.InstallSnapshotReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	// TODO: implement in snapshot milestone
+	return types.InstallSnapshotReply{Term: n.currentTerm}
+
+}
+
+func (n *Node) resetElectionTimer() {
+	if n.electionTimer == nil {
+		return
+	}
+
+	if !n.electionTimer.Stop() {
+		select {
+		case <-n.electionTimer.C:
+		default:
+		}
+	}
+	n.electionTimer.Reset(n.randomElectionTimeout())
+}
+
+func (n *Node) quorum() int {
+	return len(n.peers)/2 + 1
 }

@@ -5,6 +5,12 @@ type StateMachine interface {
 	// Apply applies a committed entry to the state machine.
 	// Called in log order. Must be deterministic.
 	Apply(entry CommitEntry)
+
+	// Snapshot returns a serialized snapshot of the current state machine state.
+	Snapshot() ([]byte, error)
+
+	// Restore replaces the state machine state with the given snapshot data.
+	Restore(data []byte) error
 }
 
 // CommitEntry is a committed log entry delivered to the state machine.
