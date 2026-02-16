@@ -222,6 +222,13 @@ func (n *Node) LeaderID() *types.ServerID {
 	return n.leaderID
 }
 
+// CurrentTerm returns the node's current term.
+func (n *Node) CurrentTerm() types.Term {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.currentTerm
+}
+
 // HandleInstallSnapshot Handle the installation of snapshot
 func (n *Node) HandleInstallSnapshot(args types.InstallSnapshotArgs) types.InstallSnapshotReply {
 	n.mu.Lock()
