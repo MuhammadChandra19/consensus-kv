@@ -52,10 +52,17 @@ func (n *Node) runCommitApplier() {
 		case <-n.commitNotify:
 			n.mu.Lock()
 			for n.lastApplied < n.commitIndex {
+				nextIdx := n.lastApplied + 1
+
+				// Skip entries below the snapshot boundary
+				if nextIdx <= n.log.BaseIndex() {
+					n.lastApplied = n.log.BaseIndex()
+					continue
+				}
+
 				n.lastApplied++
 				entry, ok := n.log.At(n.lastApplied)
 				if !ok {
-
 					n.mu.Unlock()
 					return
 				}

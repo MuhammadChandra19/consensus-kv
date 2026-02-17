@@ -257,13 +257,77 @@ func (n *Node) CurrentTerm() types.Term {
 	return n.currentTerm
 }
 
-// HandleInstallSnapshot Handle the installation of snapshot
+// HandleInstallSnapshot processes an incoming InstallSnapshot RPC from the leader.
 func (n *Node) HandleInstallSnapshot(args types.InstallSnapshotArgs) types.InstallSnapshotReply {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	// TODO: implement in snapshot milestone
-	return types.InstallSnapshotReply{Term: n.currentTerm}
 
+	reply := types.InstallSnapshotReply{Term: n.currentTerm}
+
+	// 1. Reject if leader's term is behind
+	if args.Term < n.currentTerm {
+		n.mu.Unlock()
+		return reply
+	}
+
+	// 2. If leader has a higher term, step down
+	if args.Term > n.currentTerm {
+		n.becomeFollower(args.Term)
+	}
+
+	// 3. If we're a Candidate, step down
+	if n.state == types.Candidate {
+		n.becomeFollower(args.Term)
+	}
+
+	// 4. Set leader ID and reset timer
+	n.leaderID = &args.LeaderID
+	n.resetElectionTimer()
+	reply.Term = n.currentTerm
+
+	// 5. Stale snapshot check
+	if args.LastIncludedIndex <= n.lastSnapshotIndex {
+		n.mu.Unlock()
+		return reply
+	}
+
+	// 6. Install snapshot into log
+	n.log.InstallSnapshot(args.LastIncludedIndex, args.LastIncludedTerm)
+
+	// 7. Update snapshot state
+	n.lastSnapshotIndex = args.LastIncludedIndex
+	n.lastSnapshotTerm = args.LastIncludedTerm
+
+	// 8. Update volatile state
+	if args.LastIncludedIndex > n.commitIndex {
+		n.commitIndex = args.LastIncludedIndex
+	}
+	if args.LastIncludedIndex > n.lastApplied {
+		n.lastApplied = args.LastIncludedIndex
+	}
+
+	// 9. Persist
+	snapshot := types.Snapshot{
+		LastIncludedIndex: args.LastIncludedIndex,
+		LastIncludedTerm:  args.LastIncludedTerm,
+		Data:              args.Data,
+	}
+	n.storage.SaveSnapshot(snapshot)
+	n.storage.SaveState(n.currentTerm, n.votedFor, n.log)
+
+	// 10. Release mutex before slow Restore
+	n.mu.Unlock()
+
+	// 11. Restore state machine
+	n.stateMachine.Restore(args.Data)
+
+	return reply
+}
+
+// LogBaseIndex returns the log's base index (snapshot boundary) for testing.
+func (n *Node) LogBaseIndex() uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.log.BaseIndex()
 }
 
 func (n *Node) resetElectionTimer() {

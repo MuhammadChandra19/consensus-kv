@@ -142,8 +142,55 @@ func (n *Node) broadcastAppendEntries() {
 
 }
 
+func (n *Node) sendInstallSnapshot(peer types.ServerID) {
+	n.mu.Lock()
+
+	snapshot, err := n.storage.LoadSnapshot()
+	if err != nil || snapshot == nil {
+		n.mu.Unlock()
+		return
+	}
+
+	savedTerm := n.currentTerm
+	args := types.InstallSnapshotArgs{
+		Term:              savedTerm,
+		LeaderID:          n.id,
+		LastIncludedIndex: snapshot.LastIncludedIndex,
+		LastIncludedTerm:  snapshot.LastIncludedTerm,
+		Data:              snapshot.Data,
+	}
+
+	n.mu.Unlock()
+
+	reply, err := n.transport.SendInstallSnapshot(peer, args)
+	if err != nil {
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.currentTerm != savedTerm || n.state != types.Leader {
+		return
+	}
+
+	if reply.Term > n.currentTerm {
+		n.becomeFollower(reply.Term)
+		return
+	}
+
+	n.nextIndex[peer] = snapshot.LastIncludedIndex + 1
+}
+
 func (n *Node) sendAppendEntries(peer types.ServerID) {
 	n.mu.Lock()
+
+	// Snapshot check: if follower is too far behind, send snapshot instead
+	if n.nextIndex[peer] <= n.log.BaseIndex() {
+		n.mu.Unlock()
+		n.sendInstallSnapshot(peer)
+		return
+	}
 
 	prevLogIndex := n.nextIndex[peer] - 1
 	prevLogTerm, _ := n.log.TermAt(prevLogIndex)

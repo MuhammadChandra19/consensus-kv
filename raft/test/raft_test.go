@@ -1,6 +1,7 @@
 package test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -772,4 +773,153 @@ func Test_PriorTermEntriesNotCommittedDirectly(t *testing.T) {
 		}
 	}
 
+}
+
+func Test_SnapshotCompactionAndReplication(t *testing.T) {
+	testCluster := testutil.NewTestCluster(3)
+	defer testCluster.Stop()
+
+	testCluster.Start()
+
+	leader := testCluster.Leader(1 * time.Second)
+	require.NotNil(t, leader, "expected a leader to be elected")
+
+	// Submit 5 entries
+	for i := 1; i <= 5; i++ {
+		ch, err := leader.Submit([]byte(fmt.Sprintf("cmd-%d", i)))
+		require.NoError(t, err)
+		select {
+		case res := <-ch:
+			require.NoError(t, res.Error)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for commit of cmd-%d", i)
+		}
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	// Take snapshot on the leader
+	err := leader.TakeSnapshot()
+	require.NoError(t, err)
+
+	// Verify log compacted
+	assert.Greater(t, leader.LogBaseIndex(), uint64(0), "log should be compacted")
+
+	// Submit 3 more entries
+	for i := 6; i <= 8; i++ {
+		ch, err := leader.Submit([]byte(fmt.Sprintf("cmd-%d", i)))
+		require.NoError(t, err)
+		select {
+		case res := <-ch:
+			require.NoError(t, res.Error)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for commit of cmd-%d", i)
+		}
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	// Assert all 3 state machines have 8 entries in correct order
+	for _, id := range testCluster.IDs {
+		sm := testCluster.StateMachineByID(id)
+		require.NotNil(t, sm)
+		entries := sm.Entries()
+		require.Equal(t, 8, len(entries), "node %d should have 8 entries, got %d", id, len(entries))
+		for i, entry := range entries {
+			expected := fmt.Sprintf("cmd-%d", i+1)
+			assert.Equal(t, []byte(expected), entry.Command, "node %d entry %d mismatch", id, i)
+		}
+	}
+}
+
+func Test_LaggingFollowerCatchesUpViaSnapshot(t *testing.T) {
+	testCluster := testutil.NewTestCluster(3)
+	defer testCluster.Stop()
+
+	testCluster.Start()
+
+	leader := testCluster.Leader(1 * time.Second)
+	require.NotNil(t, leader, "expected a leader to be elected")
+
+	time.Sleep(200 * time.Millisecond)
+
+	leaderID := leader.LeaderID()
+	require.NotNil(t, leaderID)
+
+	// Submit 5 entries — all 3 nodes get them
+	for i := 1; i <= 5; i++ {
+		ch, err := leader.Submit([]byte(fmt.Sprintf("cmd-%d", i)))
+		require.NoError(t, err)
+		select {
+		case res := <-ch:
+			require.NoError(t, res.Error)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for commit of cmd-%d", i)
+		}
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	// Disconnect one follower
+	var disconnectedID types.ServerID
+	for _, id := range testCluster.IDs {
+		if id != *leaderID {
+			disconnectedID = id
+			break
+		}
+	}
+	testCluster.Disconnect(disconnectedID)
+
+	// Submit 5 more entries (quorum = leader + remaining follower)
+	for i := 6; i <= 10; i++ {
+		ch, err := leader.Submit([]byte(fmt.Sprintf("cmd-%d", i)))
+		require.NoError(t, err)
+		select {
+		case res := <-ch:
+			require.NoError(t, res.Error)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for commit of cmd-%d", i)
+		}
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	// Take snapshot on leader — compacts all applied entries
+	err := leader.TakeSnapshot()
+	require.NoError(t, err)
+
+	// Submit 3 more entries
+	for i := 11; i <= 13; i++ {
+		ch, err := leader.Submit([]byte(fmt.Sprintf("cmd-%d", i)))
+		require.NoError(t, err)
+		select {
+		case res := <-ch:
+			require.NoError(t, res.Error)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for commit of cmd-%d", i)
+		}
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	// Reconnect the follower — leader will detect nextIndex <= BaseIndex
+	// and send InstallSnapshot instead of AppendEntries
+	testCluster.Reconnect(disconnectedID)
+
+	// Wait for InstallSnapshot + normal AppendEntries catch-up
+	time.Sleep(2 * time.Second)
+
+	// Verify all 3 state machines have 13 entries in correct order
+	for _, id := range testCluster.IDs {
+		sm := testCluster.StateMachineByID(id)
+		require.NotNil(t, sm)
+		entries := sm.Entries()
+		require.Equal(t, 13, len(entries),
+			"node %d should have 13 entries, got %d", id, len(entries))
+		for i, entry := range entries {
+			expected := fmt.Sprintf("cmd-%d", i+1)
+			assert.Equal(t, []byte(expected), entry.Command,
+				"node %d entry %d mismatch", id, i)
+		}
+	}
 }

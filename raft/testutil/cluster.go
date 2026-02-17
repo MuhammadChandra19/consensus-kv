@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -35,19 +36,23 @@ func (m *MockStateMachine) Snapshot() ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Simple snapshot: just copy the raw data field.
-	cp := make([]byte, len(m.data))
-	copy(cp, m.data)
-	return cp, nil
+	return json.Marshal(m.entries)
 }
 
 func (m *MockStateMachine) Restore(data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.data = make([]byte, len(data))
-	copy(m.data, data)
-	m.entries = nil
+	if len(data) == 0 {
+		m.entries = nil
+		return nil
+	}
+
+	var entries []types.CommitEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return err
+	}
+	m.entries = entries
 	return nil
 }
 
