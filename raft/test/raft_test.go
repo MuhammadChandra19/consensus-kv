@@ -477,3 +477,299 @@ func Test_ConflictResolution(t *testing.T) {
 		}
 	}
 }
+
+func Test_NoCommitMinority(t *testing.T) {
+	testCluster := testutil.NewTestCluster(5)
+	defer testCluster.Stop()
+
+	testCluster.Start()
+
+	// 1. Elect initial leader
+	leader := testCluster.Leader(1 * time.Second)
+	require.NotNil(t, leader, "expected a leader to be elected")
+
+	time.Sleep(200 * time.Millisecond)
+
+	leaderID := leader.LeaderID()
+	require.NotNil(t, leaderID)
+
+	ch, err := leader.Submit([]byte("before-partition"))
+	require.NoError(t, err)
+	select {
+	case res := <-ch:
+		require.NoError(t, res.Error)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first commit")
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	// 3. Partition: isolate S4, S5 from the leader (they won't get new entries)
+	//    Keep leader connected to S2, S3
+	var minority []types.ServerID
+	var majority []types.ServerID
+	for _, id := range testCluster.IDs {
+		if id == *leaderID {
+			continue
+		}
+		if len(majority) < 2 {
+			majority = append(majority, id)
+		} else {
+			minority = append(minority, id)
+		}
+	}
+
+	// Disconnect minority from all majority nodes (leader + 2 followers)
+	for _, minID := range minority {
+		testCluster.Transport.Disconnect(minID, *leaderID)
+		for _, majID := range majority {
+			testCluster.Transport.Disconnect(minID, majID)
+		}
+	}
+
+	chMajority, err := leader.Submit([]byte("majority-only"))
+	require.NoError(t, err)
+	select {
+	case res := <-chMajority:
+		require.NoError(t, res.Error)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first commit")
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	for _, id := range minority {
+		sm := testCluster.StateMachineByID(id)
+		entries := sm.Entries()
+		assert.Equal(t, 1, len(entries))
+	}
+
+	for _, id := range majority {
+		sm := testCluster.StateMachineByID(id)
+		entries := sm.Entries()
+		assert.Equal(t, 2, len(entries))
+	}
+
+	testCluster.Transport.Heal()
+
+	time.Sleep(3 * time.Second)
+
+	// 7. Assert all 5 nodes have the same state machine entries
+	expectedCommands := [][]byte{[]byte("before-partition"), []byte("majority-only")}
+
+	for _, id := range testCluster.IDs {
+		sm := testCluster.StateMachineByID(id)
+		require.NotNil(t, sm)
+		appliedEntries := sm.Entries()
+		require.Equal(t, len(expectedCommands), len(appliedEntries),
+			"node %d should have %d entries, got %d", id, len(expectedCommands), len(appliedEntries))
+		for i, entry := range appliedEntries {
+			assert.Equal(t, expectedCommands[i], entry.Command,
+				"node %d entry %d mismatch", id, i)
+		}
+	}
+
+}
+
+func Test_OldLeaderRevertsAndCathesUp(t *testing.T) {
+	testCluster := testutil.NewTestCluster(3)
+	defer testCluster.Stop()
+
+	testCluster.Start()
+
+	// 1. Elect initial leader
+	leader := testCluster.Leader(1 * time.Second)
+	require.NotNil(t, leader, "expected a leader to be elected")
+
+	time.Sleep(200 * time.Millisecond)
+
+	ch, err := leader.Submit([]byte("before"))
+	require.NoError(t, err)
+	select {
+	case res := <-ch:
+		require.NoError(t, res.Error)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first commit")
+	}
+
+	leaderID := leader.LeaderID()
+	time.Sleep(300 * time.Millisecond)
+
+	testCluster.Disconnect(*leaderID)
+
+	chFail, err := leader.Submit([]byte("will-fail"))
+	require.NoError(t, err)
+	require.NotNil(t, chFail)
+
+	// Wait for S2/S3 to elect a new leader
+	// Must find a leader that is NOT S1
+	var newLeader *raft.Node
+	deadline := time.After(2 * time.Second)
+	for newLeader == nil {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for new leader")
+		default:
+			for _, node := range testCluster.Nodes {
+				if node.State() == types.Leader && node != leader {
+					newLeader = node
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	// Submit on new leader — this one commits
+	newEntry, err := newLeader.Submit([]byte("new-leader-entry"))
+	require.NoError(t, err)
+	select {
+	case res := <-newEntry:
+		require.NoError(t, res.Error)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for commit on new leader")
+	}
+
+	// Reconnect S1 to everyone
+	testCluster.Reconnect(*leaderID)
+	time.Sleep(1 * time.Second)
+
+	// S1 discovers higher term, steps down, fails pending commit
+	assert.Equal(t, types.Follower, leader.State())
+
+	select {
+	case result := <-chFail:
+		assert.Error(t, result.Error) // ErrNotLeader on the CHANNEL
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pending commit to fail")
+	}
+
+	expectedCommands := [][]byte{[]byte("before"), []byte("new-leader-entry")}
+
+	for _, id := range testCluster.IDs {
+		sm := testCluster.StateMachineByID(id)
+		require.NotNil(t, sm)
+		appliedEntries := sm.Entries()
+		require.Equal(t, len(expectedCommands), len(appliedEntries),
+			"node %d should have %d entries, got %d", id, len(expectedCommands), len(appliedEntries))
+		for i, entry := range appliedEntries {
+			assert.Equal(t, expectedCommands[i], entry.Command,
+				"node %d entry %d mismatch", id, i)
+		}
+	}
+
+}
+
+func Test_PriorTermEntriesNotCommittedDirectly(t *testing.T) {
+	testCluster := testutil.NewTestCluster(5)
+	defer testCluster.Stop()
+
+	testCluster.Start()
+
+	// 1. Elect initial leader
+	leader := testCluster.Leader(1 * time.Second)
+	require.NotNil(t, leader, "expected a leader to be elected")
+
+	time.Sleep(200 * time.Millisecond)
+
+	ch, err := leader.Submit([]byte("initial"))
+	require.NoError(t, err)
+	select {
+	case res := <-ch:
+		require.NoError(t, res.Error)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first commit")
+	}
+
+	leaderID := leader.LeaderID()
+	time.Sleep(300 * time.Millisecond)
+
+	// Phase A — Create a prior-term entry on a majority:
+	// - create partition
+	var minority []types.ServerID
+	var majority []types.ServerID
+	for _, id := range testCluster.IDs {
+		if id == *leaderID {
+			continue
+		}
+		if len(majority) < 2 {
+			majority = append(majority, id)
+		} else {
+			minority = append(minority, id)
+		}
+	}
+
+	// - disconnect S4 and S5
+	for _, minID := range minority {
+		testCluster.Transport.Disconnect(minID, *leaderID)
+		for _, majID := range majority {
+			testCluster.Transport.Disconnect(minID, majID)
+		}
+	}
+
+	// - submit on S1 - commits with S1+S2+S3 (quorum=3)
+	newEntry, err := leader.Submit([]byte("prior-term"))
+	require.NoError(t, err)
+	select {
+	case res := <-newEntry:
+		require.NoError(t, res.Error)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for commit on new leader")
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	// Phase B — Create a new leader in a higher term:
+	// - Disconnect S1 and S2 from everyone (they have "prior-term").
+	// - Reconnect S4, S5, and keep S3 connected.
+	// - Wait for a new leader among {S3, S4, S5} (say S3, term T+1 or higher).
+	testCluster.Transport.Heal()
+	testCluster.Disconnect(*leaderID)
+	testCluster.Disconnect(majority[0])
+
+	testCluster.Reconnect(minority[0])
+	testCluster.Reconnect(minority[1])
+	time.Sleep(1 * time.Second)
+
+	// End of Phase B
+
+	// Phase C — Verify the new leader can commit through no-op:
+	// - The new leader's becomeLeader() appends a no-op entry.
+	// - The no-op replicates to S4, S5 (quorum = 3).
+	// - When the no-op commits, "prior-term" and "initial" are implicitly committed on S3, S4, S5.
+
+	var newLeader *raft.Node
+	deadline := time.After(3 * time.Second)
+	for newLeader == nil {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for new leader in Phase B")
+		default:
+			for _, node := range testCluster.Nodes {
+				if node.State() == types.Leader && node != leader {
+					newLeader = node
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	time.Sleep(1 * time.Second)
+	// End of Phase C
+
+	// Phase D — Heal and verify full convergence
+	testCluster.Transport.Heal()
+	time.Sleep(3 * time.Second)
+
+	expectedCommands := [][]byte{[]byte("initial"), []byte("prior-term")}
+	for _, id := range testCluster.IDs {
+		sm := testCluster.StateMachineByID(id)
+		require.NotNil(t, sm)
+		appliedEntries := sm.Entries()
+		require.Equal(t, len(expectedCommands), len(appliedEntries),
+			"node %d should have %d entries, got %d", id, len(expectedCommands), len(appliedEntries))
+		for i, entry := range appliedEntries {
+			assert.Equal(t, expectedCommands[i], entry.Command,
+				"node %d entry %d mismatch", id, i)
+		}
+	}
+
+}

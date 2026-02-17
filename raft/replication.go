@@ -181,10 +181,10 @@ func (n *Node) sendAppendEntries(peer types.ServerID) {
 		n.nextIndex[peer] = prevLogIndex + uint64(len(entries)) + 1
 		n.matchIndex[peer] = prevLogIndex + uint64(len(entries))
 		n.advanceCommitIndex()
-	}
-
-	if n.nextIndex[peer] > 1 {
-		n.nextIndex[peer]--
+	} else {
+		if n.nextIndex[peer] > 1 {
+			n.nextIndex[peer]--
+		}
 	}
 
 }

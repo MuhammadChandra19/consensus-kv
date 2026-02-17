@@ -104,6 +104,14 @@ func (n *Node) becomeLeader() {
 		n.matchIndex[peer] = 0
 	}
 
+	n.log = append(n.log, types.LogEntry{
+		Index:   n.log.LastIndex() + 1,
+		Term:    n.currentTerm,
+		Command: nil,
+	})
+
+	n.storage.SaveState(n.currentTerm, n.votedFor, n.log)
+
 	if !n.heartbeatTimer.Stop() {
 		select {
 		case <-n.heartbeatTimer.C:

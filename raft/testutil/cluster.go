@@ -23,6 +23,9 @@ type MockStateMachine struct {
 }
 
 func (m *MockStateMachine) Apply(entry types.CommitEntry) {
+	if entry.Command == nil {
+		return // no-op - skip
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.entries = append(m.entries, entry)
